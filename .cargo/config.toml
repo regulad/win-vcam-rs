@@ -1,0 +1,4 @@
+# x64 at the x86-64-v3 level (AGENTS.md, "Scope"). ARM64 takes the
+# toolchain's default.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

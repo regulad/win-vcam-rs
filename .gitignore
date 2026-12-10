@@ -1,0 +1,6 @@
+/target/
+# Editor settings stay out, but for the project's words for LTeX+ and
+# Codebook, which the hooks read.
+/.vscode/*
+!/.vscode/ltex.dictionary.en-US.txt
+/.idea/

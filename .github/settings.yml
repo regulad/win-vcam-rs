@@ -1,0 +1,19 @@
+# Repository configuration, managed by the Settings app
+# (https://github.com/repository-settings/app). The shared defaults come from
+# regulad/.github; this file sets only what is this repository's own.
+_extends: .github
+
+repository:
+  name: win-vcam-rs
+  description: >-
+    Windows 11 virtual cameras in Rust: a Media Foundation media source, and
+    the app's side that feeds it
+  homepage: ""
+  # Public from the start (Parker, 2026-12-10), as beamdump is.
+  private: false
+  # Topics: comma-and-space separated string, NOT a YAML list.
+  topics: windows, virtual-camera, media-foundation, webcam, rust
+  default_branch: master
+
+  archived: false
+  is_template: false
