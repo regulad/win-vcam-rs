@@ -1,19 +1,15 @@
 [package]
-name = "koala-vcam-source"
-description = "Koala's virtual camera: the Media Foundation media source Windows' camera service loads"
+name = "win-vcam-source"
+description = "A Windows 11 virtual camera's Media Foundation media source, which an app's own DLL exports for Windows' camera service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-
-# koala_vcam_source.dll, a COM server.
-[lib]
-crate-type = ["cdylib"]
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
-koala-diagnostics.workspace = true
-koala-vcam.workspace = true
-sentry.workspace = true
+win-vcam.workspace = true
 windows-core.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
@@ -28,7 +24,3 @@ windows = { workspace = true, features = [
     "Win32_System_SystemServices",
     "Win32_System_Variant",
 ] }
-
-[dev-dependencies]
-# The diagnostics' test sends through the SDK to a test transport.
-sentry = { workspace = true, features = ["test"] }

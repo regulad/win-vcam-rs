@@ -1,13 +1,14 @@
 [package]
-name = "koala-vcam"
-description = "Koala's virtual camera, Koala's side: its identity, the pictures' shared memory, and making the camera"
+name = "win-vcam"
+description = "A Windows 11 virtual camera, the app's side: making the camera, and the shared memory its pictures go through"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
-windows-core.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Media_MediaFoundation",

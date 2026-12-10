@@ -1,13 +1,12 @@
 //! The activator the class factory makes. The camera service makes them to
 //! read the camera's attributes, which it writes into this one's store
-//! (Koala's [`koala_vcam::USER_SID`] among them), and asks one for the media
+//! ([`win_vcam::CameraAttributes`] among them), and asks one for the media
 //! source only when an app opens the camera: so the source is made then,
 //! from the store, and making an activator costs nothing.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
 
-use koala_vcam::CLSID;
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFActivate_Impl, IMFAttributes, IMFMediaSource, MF_VIRTUALCAMERA_PROVIDE_ASSOCIATED_CAMERA_SOURCES,
     MFT_TRANSFORM_CLSID_Attribute,
@@ -31,27 +30,26 @@ pub fn create() -> windows::core::Result<IMFActivate> {
     let attributes = store()?;
     unsafe {
         attributes.SetUINT32(&MF_VIRTUALCAMERA_PROVIDE_ASSOCIATED_CAMERA_SOURCES, 1)?;
-        attributes.SetGUID(&MFT_TRANSFORM_CLSID_Attribute, &CLSID)?;
+        attributes.SetGUID(&MFT_TRANSFORM_CLSID_Attribute, &crate::app().identity.clsid)?;
     }
     Ok(Activate { attributes, source: Mutex::new(None), _counted: Counted::new() }.into())
 }
 
 impl IMFActivate_Impl for Activate_Impl {
     /// The media source: made the first time, from the camera's attributes,
-    /// which also say whether its user allows diagnostics.
+    /// which the app is shown first ([`crate::App::activated`]).
     fn ActivateObject(&self, iid: *const GUID, out: *mut *mut c_void) -> windows::core::Result<()> {
         let source = {
             let mut slot = self.source.lock().unwrap_or_else(|p| p.into_inner());
             match &*slot {
                 Some(source) => source.clone(),
                 None => {
-                    let allowed = unsafe { self.attributes.GetUINT32(&koala_vcam::DIAGNOSTICS_ALLOWED) };
-                    crate::diagnostics::camera(allowed.is_ok_and(|a| a == 1));
+                    (crate::app().activated)(&self.attributes);
                     match crate::source::create(&self.attributes) {
                         Ok(source) => slot.insert(source).clone(),
                         Err(e) => {
                             crate::log(&format!("making a source: {e}"));
-                            crate::diagnostics::error("making a source", &e);
+                            crate::report("making a source", &e);
                             return Err(e);
                         }
                     }

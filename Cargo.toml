@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/win-vcam", "crates/win-vcam-source"]
+
+[workspace.package]
+# Semantic Versioning: a library, whose API its apps build on.
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+authors = ["Parker Wahle <regulad@regulad.xyz>"]
+repository = "https://github.com/regulad/win-vcam-rs"
+# Not on crates.io until it settles (Parker, 2026-12-10): its apps depend on
+# it by a commit of this repository.
+publish = false
+
+[workspace.dependencies]
+win-vcam = { path = "crates/win-vcam", version = "0.1.0" }
+windows = "0.62.2"
+# windows' COM support, for implementing interfaces (win-vcam-source).
+windows-core = "0.62.2"

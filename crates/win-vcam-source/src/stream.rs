@@ -1,12 +1,13 @@
-//! The camera's one stream: NV12, 1920×1080, 30 pictures a second.
+//! The camera's one stream: NV12, of the camera's [`Format`].
 //!
 //! The camera service asks for samples (`RequestSample`, with a token
-//! each), and a thread of the stream's answers them: it waits for Koala's
-//! next picture, or a picture's time (1/30 s) without one, and gives the
-//! oldest request a sample of the latest picture, timed with the system
-//! clock. So it runs at Koala's rate while Koala sends, and at 30 a second,
-//! black, while Koala doesn't. Its shared memory ([`koala_vcam::frames`]) is
-//! made when the stream starts, and tried again each second until it can be.
+//! each), and a thread of the stream's answers them: it waits for the app's
+//! next picture, or a picture's time (at the camera's rate) without one, and
+//! gives the oldest request a sample of the latest picture, timed with the
+//! system clock. So it runs at the app's rate while the app sends, and at
+//! the camera's, black, while the app doesn't. Its shared memory
+//! ([`win_vcam::frames`]) is made when the stream starts, and tried again
+//! each second until it can be.
 //!
 //! **The samples are its own, in memory, never the service's** (the source
 //! reports `MFSampleAllocatorUsage_UsesCustomAllocator`, as Microsoft's
@@ -17,17 +18,17 @@
 //! that lock itself. Microsoft's `SimpleMediaSource` writes them in
 //! `RequestSample`, on the service's thread; this stream's thread writes
 //! memory, and the service moves the samples to the GPU. That costs a copy
-//! a picture. (Trial 30's crash began with a stream's Stop waiting on a
-//! locked device; the stream was the built-in camera's, and this source had
-//! been given no GPU then: `docs/virtual-camera.md`, "Tried".)
+//! a picture. (Koala's trial 30's crash began with a stream's Stop waiting
+//! on a locked device; the stream was the built-in camera's, and this
+//! source had been given no GPU then: the repository's `AGENTS.md`.)
 //!
 //! A crash around the camera may not be this code's at all. A stream hung
 //! in Stop makes the camera service's watchdog ask for a live kernel dump,
 //! and while WSL's virtual machine runs, gathering the processors for one
 //! can stall until the DPC watchdog stops Windows (bugcheck 0x133, in
 //! `nt!IopLiveDumpCorralDpc` and `winhvr!WinHvpVpDispatchLoop`): Windows'
-//! own bug, microsoft/WSL#10843, and trial 30's crash. Look at a crash dump
-//! for those frames before suspecting this stream.
+//! own bug, microsoft/WSL#10843, and Koala's trial 30's crash. Look at a
+//! crash dump for those frames before suspecting this stream.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +36,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use koala_vcam::frames::{self, FRAME_SIZE, HEIGHT, Names, Reader, WIDTH};
+use win_vcam::frames::{self, Names, Reader};
+use win_vcam::{CameraAttributes, Format};
 use windows::Win32::Foundation::{E_POINTER, S_OK};
 use windows::Win32::Media::KernelStreaming::PINNAME_VIDEO_CAPTURE;
 use windows::Win32::Media::MediaFoundation::*;
@@ -48,9 +50,6 @@ use crate::source::now;
 
 pub const STREAM_ID: u32 = 0;
 
-/// A picture's length, in 100 ns units.
-const PICTURE: i64 = 333_333;
-const PICTURE_MS: u32 = 33;
 /// Samples the allocator keeps, as the samples have.
 const SAMPLES: u32 = 10;
 
@@ -91,21 +90,21 @@ struct Delivery {
 pub struct Stream {
     descriptor: IMFStreamDescriptor,
     attributes: IMFAttributes,
-    /// The user whose Koala feeds the camera, if the camera says.
-    sid: Option<String>,
+    /// What the camera's attributes said: whose, which, and its format.
+    told: CameraAttributes,
     shared: Shared,
     delivery: Mutex<Option<Delivery>>,
     _counted: Counted,
 }
 
 impl Stream {
-    pub fn create(sid: Option<String>) -> windows::core::Result<ComObject<Self>> {
-        let media_type = nv12()?;
+    pub fn create(told: CameraAttributes) -> windows::core::Result<ComObject<Self>> {
+        let media_type = nv12(&told.format)?;
         let descriptor = unsafe { MFCreateStreamDescriptor(STREAM_ID, &[Some(media_type.clone())])? };
         unsafe { descriptor.GetMediaTypeHandler()?.SetCurrentMediaType(&media_type)? };
         let attributes = crate::attributes::store()?;
         // On the stream's attributes and its descriptor alike: a capture
-        // stream (the only category a virtual camera may have), of colour,
+        // stream (the only category a virtual camera may have), of color,
         // shared between apps.
         for store in [&attributes, &descriptor.cast::<IMFAttributes>()?] {
             unsafe {
@@ -119,7 +118,7 @@ impl Stream {
         Ok(ComObject::new(Self {
             descriptor,
             attributes,
-            sid,
+            told,
             shared: Shared(Arc::new(Mutex::new(State {
                 queue: Some(queue),
                 source: None,
@@ -171,10 +170,10 @@ impl Stream {
         let mut delivery = self.delivery.lock().unwrap_or_else(|p| p.into_inner());
         if delivery.is_none() {
             let stop = Arc::new(AtomicBool::new(false));
-            let (shared, sid, flag) = (self.shared.clone(), self.sid.clone(), stop.clone());
+            let (shared, told, flag) = (self.shared.clone(), self.told.clone(), stop.clone());
             let thread = std::thread::Builder::new()
-                .name("koala-vcam delivery".into())
-                .spawn(move || deliver(shared, sid, flag))
+                .name("win-vcam delivery".into())
+                .spawn(move || deliver(shared, told, flag))
                 .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
             *delivery = Some(Delivery { stop, thread });
         }
@@ -218,22 +217,22 @@ impl Stream {
     }
 }
 
-/// The stream's media type: NV12 1080p30, BT.709 (HD's, which the iPhone's
-/// stream doesn't name), limited range (as its SPS says).
-fn nv12() -> windows::core::Result<IMFMediaType> {
+/// The stream's media type: NV12 of the camera's size and rate, BT.709
+/// (HD's), limited range.
+fn nv12(format: &Format) -> windows::core::Result<IMFMediaType> {
     let t = unsafe { MFCreateMediaType()? };
     let pack = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
     unsafe {
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        t.SetUINT64(&MF_MT_FRAME_SIZE, pack(WIDTH, HEIGHT))?;
-        t.SetUINT64(&MF_MT_FRAME_RATE, pack(30, 1))?;
+        t.SetUINT64(&MF_MT_FRAME_SIZE, pack(format.width, format.height))?;
+        t.SetUINT64(&MF_MT_FRAME_RATE, pack(format.rate.0, format.rate.1))?;
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         t.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
         t.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1)?;
-        t.SetUINT32(&MF_MT_SAMPLE_SIZE, FRAME_SIZE as u32)?;
-        t.SetUINT32(&MF_MT_DEFAULT_STRIDE, WIDTH)?;
+        t.SetUINT32(&MF_MT_SAMPLE_SIZE, format.frame_size() as u32)?;
+        t.SetUINT32(&MF_MT_DEFAULT_STRIDE, format.width)?;
         t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
         t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
         t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
@@ -242,30 +241,31 @@ fn nv12() -> windows::core::Result<IMFMediaType> {
     Ok(t)
 }
 
-/// The user's section and event: global, where the camera service makes
+/// The camera's section and event: global, where the camera service makes
 /// them; local, in a test, which can't.
-pub fn names(sid: &str) -> Names {
-    if cfg!(test) { Names::with_prefix(r"Local\", sid) } else { Names::for_user(sid) }
+pub fn names(told: &CameraAttributes) -> Result<Names, String> {
+    let prefix = if cfg!(test) { r"Local\" } else { r"Global\" };
+    Names::with_prefix(prefix, &crate::app().identity, &told.user, &told.id)
 }
 
 /// The stream's thread: answers requests until stopped.
-fn deliver(shared: Shared, sid: Option<String>, stop: Arc<AtomicBool>) {
+fn deliver(shared: Shared, told: CameraAttributes, stop: Arc<AtomicBool>) {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let names = sid.as_deref().map(names);
+    let format = told.format;
+    // Up to a picture's time, to the millisecond below.
+    let picture_ms = (format.picture() / 10_000).max(1) as u32;
+    let names = names(&told);
     let mut reader: Option<Reader> = None;
     let mut tried: Option<Instant> = None;
-    let mut picture = vec![0u8; FRAME_SIZE];
-    frames::black(&mut picture);
+    let mut picture = vec![0u8; format.frame_size()];
+    frames::black(&format, &mut picture);
     let mut black = true;
     let mut reported = false;
     let (mut sent, mut failed) = (0u64, 0u64);
     while !stop.load(Ordering::SeqCst) {
-        if reader.is_none()
-            && let (Some(names), Some(sid)) = (&names, &sid)
-            && tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-        {
+        if reader.is_none() && tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             tried = Some(Instant::now());
-            match Reader::create(names, sid) {
+            match names.as_ref().map_err(Clone::clone).and_then(|names| Reader::create(names, &told.user, &format)) {
                 Ok(made) => {
                     crate::log("the shared memory is made");
                     reader = Some(made);
@@ -273,22 +273,22 @@ fn deliver(shared: Shared, sid: Option<String>, stop: Arc<AtomicBool>) {
                 Err(e) if !reported => {
                     reported = true;
                     crate::log(&format!("the shared memory: {e}"));
-                    crate::diagnostics::error("the shared memory", &e);
+                    crate::report("the shared memory", &e);
                 }
                 Err(_) => {}
             }
         }
         match &mut reader {
             Some(reader) => {
-                reader.wait(PICTURE_MS);
+                reader.wait(picture_ms);
                 if reader.copy_latest(&mut picture).is_some() {
                     black = false;
                 } else if !black && !reader.writer_present() {
-                    frames::black(&mut picture);
+                    frames::black(&format, &mut picture);
                     black = true;
                 }
             }
-            None => std::thread::sleep(Duration::from_millis(PICTURE_MS.into())),
+            None => std::thread::sleep(Duration::from_millis(picture_ms.into())),
         }
         let (token, allocator, queue) = {
             let mut state = shared.lock();
@@ -301,7 +301,7 @@ fn deliver(shared: Shared, sid: Option<String>, stop: Arc<AtomicBool>) {
                 _ => continue,
             }
         };
-        match send(&allocator, &queue, &picture, token.as_ref()) {
+        match send(&allocator, &queue, &format, &picture, token.as_ref()) {
             Ok(()) => {
                 sent += 1;
                 if sent == 1 || sent % 9_000 == 0 {
@@ -318,7 +318,7 @@ fn deliver(shared: Shared, sid: Option<String>, stop: Arc<AtomicBool>) {
                 }
                 // The first of a delivery's: the rest are likely the same.
                 if failed == 1 {
-                    crate::diagnostics::error("delivering a sample", &e);
+                    crate::report("delivering a sample", &e);
                 }
             }
         }
@@ -330,15 +330,16 @@ fn deliver(shared: Shared, sid: Option<String>, stop: Arc<AtomicBool>) {
 fn send(
     allocator: &IMFVideoSampleAllocatorEx,
     queue: &IMFMediaEventQueue,
+    format: &Format,
     picture: &[u8],
     token: Option<&IUnknown>,
 ) -> windows::core::Result<()> {
     let sample = unsafe { allocator.AllocateSample()? };
     let buffer = unsafe { sample.GetBufferByIndex(0)? };
-    fill(&buffer, picture)?;
+    fill(&buffer, format, picture)?;
     unsafe {
         sample.SetSampleTime(MFGetSystemTime())?;
-        sample.SetSampleDuration(PICTURE)?;
+        sample.SetSampleDuration(format.picture())?;
         if let Some(token) = token {
             sample.SetUnknown(&MFSampleExtension_Token, token)?;
         }
@@ -346,9 +347,12 @@ fn send(
     }
 }
 
-/// Copies an NV12 picture into a buffer, at the buffer's pitch.
-fn fill(buffer: &IMFMediaBuffer, picture: &[u8]) -> windows::core::Result<()> {
-    let (w, h) = (WIDTH as usize, HEIGHT as usize);
+/// Copies an NV12 picture of `format` into a buffer, at the buffer's pitch.
+fn fill(buffer: &IMFMediaBuffer, format: &Format, picture: &[u8]) -> windows::core::Result<()> {
+    let (w, h, frame) = (format.width as usize, format.height as usize, format.frame_size());
+    if picture.len() < frame {
+        return Err(windows::core::Error::from(MF_E_BUFFERTOOSMALL));
+    }
     if let Ok(two_d) = buffer.cast::<IMF2DBuffer2>() {
         let (mut scan0, mut pitch, mut start, mut length) = (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
         unsafe { two_d.Lock2DSize(MF2DBuffer_LockFlags_Write, &mut scan0, &mut pitch, &mut start, &mut length)? };
@@ -356,7 +360,8 @@ fn fill(buffer: &IMFMediaBuffer, picture: &[u8]) -> windows::core::Result<()> {
             Ok(pitch) if pitch >= w && (length as usize) >= pitch * h * 3 / 2 => {
                 // SAFETY: the lock gives `length` bytes from `start`, which
                 // hold the luma plane's `h` rows of `pitch`, then the
-                // chroma's `h / 2`: checked above.
+                // chroma's `h / 2`: checked above. The picture holds a
+                // frame's bytes, also checked.
                 unsafe {
                     for row in 0..h {
                         std::ptr::copy_nonoverlapping(picture[row * w..].as_ptr(), scan0.add(row * pitch), w);
@@ -375,16 +380,16 @@ fn fill(buffer: &IMFMediaBuffer, picture: &[u8]) -> windows::core::Result<()> {
     }
     let (mut data, mut max) = (std::ptr::null_mut(), 0u32);
     unsafe { buffer.Lock(&mut data, Some(&mut max), None)? };
-    let result = if (max as usize) < FRAME_SIZE {
+    let result = if (max as usize) < frame {
         Err(windows::core::Error::from(MF_E_BUFFERTOOSMALL))
     } else {
-        // SAFETY: the buffer holds `max` bytes, at least FRAME_SIZE.
-        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), data, FRAME_SIZE) };
+        // SAFETY: the buffer holds `max` bytes, at least a frame's.
+        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), data, frame) };
         Ok(())
     };
     unsafe {
         buffer.Unlock()?;
-        buffer.SetCurrentLength(FRAME_SIZE as u32)?;
+        buffer.SetCurrentLength(frame as u32)?;
     }
     result
 }

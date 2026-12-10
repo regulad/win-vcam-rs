@@ -1,15 +1,33 @@
 //! The source in this process, driven as the camera service drives it:
-//! activated with the camera's attributes, started, given Koala's picture
-//! through the shared memory, asked for a sample.
+//! activated with the camera's attributes, started, given the app's
+//! picture through the shared memory, asked for a sample.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use koala_vcam::frames::{self, FRAME_SIZE, HEIGHT, WIDTH, Writer};
+use win_vcam::frames::{self, Writer};
+use win_vcam::{CameraAttributes, Format, Identity};
 use windows::Win32::Media::KernelStreaming::PINNAME_VIDEO_CAPTURE;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::core::{HSTRING, IUnknown, Interface};
+use windows::core::{GUID, IUnknown, Interface};
+
+/// How many sources the app was shown a camera for.
+static ACTIVATED: AtomicUsize = AtomicUsize::new(0);
+
+static APP: crate::App = crate::App {
+    activated: |_| {
+        ACTIVATED.fetch_add(1, Ordering::SeqCst);
+    },
+    ..crate::App::new(
+        Identity { clsid: GUID::from_u128(0x1), name: "win-vcam-source's tests", namespace: "WinVcam.SourceTests" },
+        "win-vcam-source-tests",
+    )
+};
+
+/// Small, so that a debug build copies it quickly, at vMix's rate.
+const FORMAT: Format = Format { width: 320, height: 180, rate: (60000, 1001) };
 
 /// The next event of `kind` from a generator, within a second.
 fn event(generator: &IMFMediaEventGenerator, kind: i32) -> IMFMediaEvent {
@@ -42,17 +60,22 @@ fn picture(sample: &IMFSample) -> Vec<u8> {
 }
 
 #[test]
-fn a_started_source_answers_a_request_with_koalas_picture() {
+fn a_started_source_answers_a_request_with_the_apps_picture() {
+    let _ = crate::APP.set(&APP);
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.unwrap();
-    let sid = frames::current_user_sid().unwrap();
+    let user = frames::current_user_sid().unwrap();
     let activate = crate::activate::create().unwrap();
-    // As Koala sets them on the camera, and the camera service passes them
-    // on. (A camera that refused diagnostics would stop them for every test
-    // in this process, `diagnostics`'s own among them.)
-    unsafe { activate.SetString(&koala_vcam::USER_SID, &HSTRING::from(&sid)) }.unwrap();
-    unsafe { activate.SetUINT32(&koala_vcam::DIAGNOSTICS_ALLOWED, 1) }.unwrap();
+    assert!(
+        unsafe { activate.ActivateObject::<IMFMediaSourceEx>() }.is_err(),
+        "a camera that says nothing has no source"
+    );
+    // As VirtualCamera sets them on the camera, and the camera service
+    // passes them on.
+    let told = CameraAttributes { user: user.clone(), id: "test".into(), format: FORMAT };
+    told.set(&activate.cast().unwrap()).unwrap();
     let source: IMFMediaSourceEx = unsafe { activate.ActivateObject() }.unwrap();
+    assert_eq!(ACTIVATED.load(Ordering::SeqCst), 2, "the app was shown both cameras");
     // What the camera service reads before starting it.
     let attributes = unsafe { source.GetSourceAttributes() }.unwrap();
     assert!(unsafe { attributes.GetUnknown::<IUnknown>(&MF_DEVICEMFT_SENSORPROFILE_COLLECTION) }.is_ok());
@@ -66,8 +89,9 @@ fn a_started_source_answers_a_request_with_koalas_picture() {
     assert_eq!(unsafe { media_type.GetGUID(&MF_MT_SUBTYPE) }.unwrap(), MFVideoFormat_NV12);
     assert_eq!(
         unsafe { media_type.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap(),
-        (u64::from(WIDTH) << 32) | u64::from(HEIGHT)
+        (u64::from(FORMAT.width) << 32) | u64::from(FORMAT.height)
     );
+    assert_eq!(unsafe { media_type.GetUINT64(&MF_MT_FRAME_RATE) }.unwrap(), (60000 << 32) | 1001);
 
     unsafe { source.Start(&descriptor, std::ptr::null(), &PROPVARIANT::default()) }.unwrap();
     let generator: IMFMediaEventGenerator = source.cast().unwrap();
@@ -76,16 +100,17 @@ fn a_started_source_answers_a_request_with_koalas_picture() {
     let stream_events: IMFMediaEventGenerator = stream.cast().unwrap();
     event(&stream_events, MEStreamStarted.0);
 
-    // Black, before Koala has written.
+    // Black, before the app has written.
     unsafe { stream.RequestSample(None) }.unwrap();
     let sample: IMFSample = object(&event(&stream_events, MEMediaSample.0));
     let got = picture(&sample);
-    assert_eq!(got.len(), FRAME_SIZE);
-    assert!(got[..(WIDTH * HEIGHT) as usize].iter().all(|&y| y == 16), "black luma");
+    assert_eq!(got.len(), FORMAT.frame_size());
+    assert!(got[..(FORMAT.width * FORMAT.height) as usize].iter().all(|&y| y == 16), "black luma");
     assert!(unsafe { sample.GetSampleTime() }.unwrap() > 0);
+    assert_eq!(unsafe { sample.GetSampleDuration() }.unwrap(), 166_833);
 
-    // Koala's picture, once the stream has made its shared memory.
-    let names = crate::stream::names(&sid);
+    // The app's picture, once the stream has made its shared memory.
+    let names = crate::stream::names(&told).unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut writer = loop {
         if let Some(writer) = Writer::open(&names).unwrap() {
@@ -94,12 +119,13 @@ fn a_started_source_answers_a_request_with_koalas_picture() {
         assert!(Instant::now() < deadline, "the stream made no shared memory");
         std::thread::sleep(Duration::from_millis(10));
     };
-    let koala: Vec<u8> = (0..FRAME_SIZE).map(|i| (i % 253) as u8).collect();
-    writer.write(WIDTH, HEIGHT, &koala);
+    assert_eq!(writer.format(), FORMAT);
+    let app: Vec<u8> = (0..FORMAT.frame_size()).map(|i| (i % 253) as u8).collect();
+    writer.write(FORMAT.width, FORMAT.height, &app);
     std::thread::sleep(Duration::from_millis(50));
     unsafe { stream.RequestSample(None) }.unwrap();
     let sample: IMFSample = object(&event(&stream_events, MEMediaSample.0));
-    assert!(picture(&sample) == koala, "Koala's picture, as written");
+    assert!(picture(&sample) == app, "the app's picture, as written");
 
     unsafe { source.Stop() }.unwrap();
     event(&stream_events, MEStreamStopped.0);

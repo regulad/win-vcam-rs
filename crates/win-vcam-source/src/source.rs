@@ -14,11 +14,12 @@
 
 use std::sync::Mutex;
 
+use win_vcam::CameraAttributes;
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, ERROR_SET_NOT_FOUND, S_OK};
 use windows::Win32::Media::KernelStreaming::{IKsControl, IKsControl_Impl, KSCAMERAPROFILE_Legacy, KSIDENTIFIER};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::core::{BOOL, ComObject, GUID, HRESULT, IUnknown, Interface, PWSTR, Ref, implement, w};
+use windows::core::{BOOL, ComObject, GUID, HRESULT, HSTRING, IUnknown, Interface, Ref, implement};
 
 use crate::Counted;
 use crate::stream::{STREAM_ID, Stream};
@@ -38,20 +39,25 @@ pub struct Source {
     _counted: Counted,
 }
 
-/// The source, from the camera's attributes (the activator's store).
+/// The source, from the camera's attributes (the activator's store), which
+/// must all be there ([`CameraAttributes::get`]).
 pub fn create(camera: &IMFAttributes) -> windows::core::Result<IMFMediaSource> {
+    let told = CameraAttributes::get(camera).map_err(|e| windows::core::Error::new(E_INVALIDARG, e))?;
+    let (numerator, denominator) = told.format.rate;
+    // The legacy profile, of the stream's one rate at most.
+    let filter = HSTRING::from(format!("((RES==;FRT<={numerator},{denominator};SUT==))"));
     let attributes = crate::attributes::store()?;
-    let sid = unsafe {
+    unsafe {
         camera.CopyAllItems(&attributes)?;
         let profiles = MFCreateSensorProfileCollection()?;
         let legacy = MFCreateSensorProfile(&KSCAMERAPROFILE_Legacy, 0, None)?;
-        legacy.AddProfileFilter(STREAM_ID, w!("((RES==;FRT<=30,1;SUT==))"))?;
+        legacy.AddProfileFilter(STREAM_ID, &filter)?;
         profiles.AddProfile(&legacy)?;
         attributes.SetUnknown(&MF_DEVICEMFT_SENSORPROFILE_COLLECTION, &profiles)?;
-        string(camera, &koala_vcam::USER_SID)
-    };
-    crate::log(if sid.is_some() { "a source made" } else { "a source made, with no user: it shows black" });
-    let stream = Stream::create(sid)?;
+    }
+    let format = told.format;
+    crate::log(&format!("a source made: {}x{} at {numerator}/{denominator}", format.width, format.height));
+    let stream = Stream::create(told)?;
     let descriptor = unsafe { MFCreatePresentationDescriptor(Some(&[Some(stream.descriptor())]))? };
     // Selected from the start, as Microsoft's sample has it: a descriptor's
     // streams are made deselected.
@@ -64,15 +70,6 @@ pub fn create(camera: &IMFAttributes) -> windows::core::Result<IMFMediaSource> {
         _counted: Counted::new(),
     });
     source.to_interface::<IMFMediaSourceEx>().cast()
-}
-
-/// A string attribute, if it's there.
-unsafe fn string(attributes: &IMFAttributes, key: &GUID) -> Option<String> {
-    let (mut text, mut length) = (PWSTR::null(), 0u32);
-    unsafe { attributes.GetAllocatedString(key, &mut text, &mut length) }.ok()?;
-    let value = unsafe { text.to_string() }.ok();
-    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(text.0 as *const _)) };
-    value
 }
 
 impl Source_Impl {
