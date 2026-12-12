@@ -37,11 +37,14 @@ repos:
   # Prose in markup, checked by LTeX+, and the names code defines, checked
   # by Codebook, both with the settings regulad/dotfiles installs. CI has
   # neither, and runs pre-commit with SKIP=ltex-plus,codebook.
+  # ai-usage-disclosure checks README.md's disclosure of LLM use, at the
+  # commit-msg stage.
   - repo: https://github.com/regulad/pre-commit-hooks
-    rev: e44c055a3c1ca3852ffa591012737d83f632d978  # frozen: v0.2.0
+    rev: 83c4096bab50ff8a30ba19959f888e1ace0119b3  # frozen: v0.4.1
     hooks:
       - id: ltex-plus
       - id: codebook
+      - id: ai-usage-disclosure
   - repo: local
     hooks:
       # Formats in place (rustfmt.toml); a commit that needed it fails once,

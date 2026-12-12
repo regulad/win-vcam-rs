@@ -61,6 +61,12 @@ if let Some(mut writer) = Writer::open(camera.names())? {
 }
 ```
 
+## LLM usage
+
+<!--AI_USAGE_DISCLOSED-->
+Anthropic's Claude Code using the model Claude Opus 5.5 was used to accelerate
+the iteration of this project.
+
 ## License
 
 win-vcam-rs is free software: you can redistribute it and/or modify it under
